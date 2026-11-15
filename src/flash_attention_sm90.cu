@@ -480,7 +480,13 @@ void flash_attention_kernel_arch(const scalar_t* q, const scalar_t* k, const sca
       }
       //convert output to fp16
       convert_type_out(mma2rO, mma2rO_half);
-      cute::tma_store_wait<0>();
+      // Only the issuing thread can wait for its previous TMA store. Keep
+      // every writer out of sO until all three stores have finished reading it.
+      if (warp_group_thread_idx == 0) {
+        cute::tma_store_wait<0>();
+      }
+      cutlass::arch::NamedBarrier::sync(
+          kConsumerThreads, cutlass::arch::ReservedNamedBarriers::EpilogueBarrier);
       //copy O from register to share memory
       copy(r2s_copyO_atom, tOrO_r2s, tOsO_r2s);
 
@@ -493,8 +499,14 @@ void flash_attention_kernel_arch(const scalar_t* q, const scalar_t* k, const sca
       // tma copy O share memory  to global memory
       if(warp_group_thread_idx == 0) {
         copy(tmaO, tOsO, tOgO);
+        cute::tma_store_arrive();
       }
-      cute::tma_store_arrive();
+    }
+
+    // The last tile has no next iteration to drain its outstanding store.
+    // Keep the CTA's shared memory alive until TMA has finished reading sO.
+    if (warp_group_thread_idx == 0) {
+      cute::tma_store_wait<0>();
     }
 
   }

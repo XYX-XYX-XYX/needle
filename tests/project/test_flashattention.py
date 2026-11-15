@@ -152,3 +152,59 @@ def test_attention_activation_vs_torch(batch_size, num_heads, queries_len, inner
     
     # --- 对比 ---
     np.testing.assert_allclose(res_ndl_val, res_torch_val, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize(
+    "batch_size,num_heads,queries_len",
+    [(1, 1, 128), (16, 32, 128), (16, 32, 256)],
+    ids=["single_tile", "persistent_short", "persistent_multi_kv"],
+)
+@pytest.mark.parametrize("input_kind", ["head_tag", "random"])
+@pytest.mark.parametrize("device", [CUDA_DEVICE])
+def test_sm90_output_store_repeated(
+    batch_size, num_heads, queries_len, input_kind, device
+):
+    """Exercise both the final TMA store and sO reuse by persistent CTAs."""
+    _skip_unsupported_kernel("sm90")
+    shape = (batch_size, num_heads, queries_len, 64)
+    if input_kind == "head_tag":
+        # Uniform attention returns the tag for this head at every position.
+        # Different heads have distinct, exactly representable FP16 tags, so
+        # overwriting sO with a later work tile cannot hide in the tolerance.
+        q_np = np.zeros(shape, dtype=np.float16)
+        k_np = np.zeros(shape, dtype=np.float16)
+        tags = (np.arange(batch_size * num_heads) + 1) / 512
+        tags = tags.astype(np.float16).reshape(batch_size, num_heads, 1, 1)
+        v_np = np.broadcast_to(tags, shape).copy()
+        expected = v_np
+        atol, rtol = 1e-3, 0.0
+    else:
+        rng = np.random.RandomState(19943)
+        q_np, k_np, v_np = [rng.randn(*shape).astype(np.float16) for _ in range(3)]
+        q_torch, k_torch, v_torch = [
+            torch.from_numpy(array).to("cuda") for array in (q_np, k_np, v_np)
+        ]
+        expected = (
+            torch.nn.functional.scaled_dot_product_attention(
+                q_torch, k_torch, v_torch, dropout_p=0.0, is_causal=False
+            )
+            .cpu()
+            .numpy()
+        )
+        atol, rtol = 1e-2, 1e-2
+
+    q, k, v = [ndl.Tensor(array, device=device) for array in (q_np, k_np, v_np)]
+    layer = nn.FlashMutiHeadAttention(
+        dropout=0.0, causal=False, device=device, dtype="float16", kernel="sm90"
+    )
+    # Short sequences and >132 work tiles repeatedly reuse each CTA's sO.
+    # A single launch can miss the race, so validate every repetition.
+    for repeat in range(20):
+        actual = layer(q, k, v).numpy()
+        np.testing.assert_allclose(
+            actual,
+            expected,
+            atol=atol,
+            rtol=rtol,
+            err_msg=f"SM90 output store repetition {repeat}, {input_kind}",
+        )
